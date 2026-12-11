@@ -71,7 +71,10 @@ DATA_DIR=./.data LISTEN_PORTS=8080 python3 -m bsonarchive.server
 | GET | `/api/v1/info` | 限制、允许类型码、单号约定、端点清单 |
 | GET | `/api/v1/stats` | `version`、`documents`、`live_bytes`、`volume_bytes`、压实/钉选状态与预算判定 |
 | POST/PUT | `/api/v1/bson` | 原始 BSON 流整批上传（也接受 `/upload`、`/write`、`/import` 等别名；JSON base64 信封见下） |
-| GET | `/api/v1/export[.bson]` | 流式导出锁定起始版的全部文档原始字节；`?version=N` 尝试导出指定版（已压实回收则 409） |
+| GET | `/api/v1/export[.bson]` | 流式导出锁定起始版的全部文档原始字节；`?version=N` 尝试导出指定版（已压实回收则 409）。加 `?path=a.b.c`（及可选闭区间 `min`/`max`）改为**按索引值区间**导出 |
+| POST | `/api/v1/indexes` | 按非 `_id` 点路径 `path` 与 `type` 建持久二级索引（单号幂等，不改版号） |
+| GET | `/api/v1/indexes` | 列出索引（path、type、条目数、构建版本） |
+| DELETE | `/api/v1/indexes?path=a.b.c` | 按 path 删除索引（不存在 404） |
 | GET | `/api/v1/documents` | 文档清单（`_id`、字节数、所在段文件） |
 | GET | `/api/v1/documents/{_id}` | 取单篇文档的原始 BSON |
 | POST | `/api/v1/delete` | JSON 批量点路径删字段 |
@@ -112,8 +115,47 @@ Content-Type 建议 `application/bson`。也支持 JSON 信封
  "documents_total":3,"live_bytes":1610,"body_sha256":"..."}
 ```
 
-#### 点路径删字段
+#### 二级索引与区间导出
 
+在**非 `_id`** 点路径上建立持久索引，用于按字段值区间快速导出，避免全库扫描：
+
+```bash
+# 建索引（单号幂等；同号同参回原结果，异参 409；同 path 异 type 重建 409）
+curl -X POST http://localhost:8080/api/v1/indexes \
+  -H 'Content-Type: application/json' -H 'X-Request-Id: IDX-1' \
+  -d '{"path":"meta.level1.value","type":"int"}'
+
+# 列索引（path / type / 条目数 / 构建版本）与删除
+curl -s http://localhost:8080/api/v1/indexes
+curl -X DELETE 'http://localhost:8080/api/v1/indexes?path=meta.level1.value'
+
+# 按值区间导出（闭区间，min / max 均可省略；按值、再按 _id 升序）
+curl -s -D - -o part.bson \
+  'http://localhost:8080/api/v1/export?path=meta.level1.value&min=10&max=20'
+```
+
+- `type` 仅 `int` 与 `string`：
+  - `int`：int32 与 int64 **合排**为同一有符号数值序（负值、跨位宽正确）；
+  - `string`：按严格 UTF-8 **字节序**（即 Unicode 码点序）。
+- **缺路径或类型不符的文档不入索引**：路径不存在、中间段不是子文档、或值
+  不是该类型（如 int 索引遇到字符串）时跳过；这些文档不会出现在区间导出中。
+- **同步更新**：跨请求覆盖某文档、删除该路径字段、删除其祖先文档（重写去掉
+  整个子文档）都会在同一提交内更新索引；压实不改变索引语义。
+- 建索引**不改版号**；在同一单号同参重交返回原始结果（`idempotent: true`），
+  异参或同 path 异 type 返回 `409`；坏参数（空 path、空段、`_id`、未知
+  type）返回 `400 bad_index_path` / `bad_index_type`。
+- 建索引与慢导出期间**并发写/删/压实及删索引不断流**：构建扫描钉选的不可变
+  快照，构建期到达的提交在其封存前增量并入；建成结果**包含构建期提交**。
+- **崩溃恢复**：定义文件仅在条目文件 (`indexes/iNNNNNNNNNN.e00000.bin`) 落盘
+  并 fsync 后原子封存；`kill -9` 中断的半途构建（无定义文件的孤儿条目）重启
+  时清除；已建索引与单号回执保留，后续写入继续增量维护，版号续增。
+- 区间导出锁定**起始版**（响应头 `X-Export-Version`）；正文按索引值、`_id`
+  升序流式输出原始 BSON 字节。响应头 `X-Read-Bytes` 报告为本次导出**实际
+  读取的数据字节数**，恒 `≤` 命中文档长度之和（无索引全库导出时等于活字节）。
+- 未建索引的 `path` → `404 index_not_found`；`min`/`max` 非整数或 `min > max`
+  → `400 bad_index_bound`。
+
+#### 点路径删字段
 ```bash
 curl -X POST http://localhost:8080/api/v1/delete \
   -H 'Content-Type: application/json' -H 'X-Request-Id: D-1' \
@@ -147,7 +189,9 @@ curl -X POST http://localhost:8080/api/v1/delete \
 `bad_document_length`、`bad_string_length`、`length_mismatch`、
 `bad_dot_path`、`field_not_found`、`path_segment_not_document`、
 `forbidden_top_level_id_delete`、`request_id_conflict`、`document_not_found`、
-`version_unavailable`。
+`version_unavailable`、`index_exists`、`index_type_conflict`、
+`index_not_found`、`index_building`、`bad_index_path`、`bad_index_type`、
+`bad_index_bound`。
 
 ## 一致性与存储设计
 
@@ -156,6 +200,9 @@ curl -X POST http://localhost:8080/api/v1/delete \
 ├── tmp/                 # 上传落盘暂存 / 删除重写暂存 / 压实临时文件（原子 rename）
 ├── segments/vNNNNNNNNNN.bson   # 每个提交版本的不可变增量段（写入的获胜文档原始字节）
 ├── compact/cGGGGGGGGGG.bson    # 压实后的全量活态文件（每 _id 一份最新原文字节）
+├── indexes/
+│   ├── iNNNNNNNNNN.json        # 索引定义（path/type/version/request_id/fingerprint）
+│   └── iNNNNNNNNNN.e00000.bin  # 封存的排序条目：(key, _id)，构建后不再变
 └── meta/
     ├── vNNNNNNNNNN.json # 版本提交记录 = 单号回执（ticket/sha256/entries/结果）
     └── cGGGGGGGGGG.json # 压实清单（generation/version/entries/live_bytes）
@@ -182,7 +229,14 @@ curl -X POST http://localhost:8080/api/v1/delete \
    排空（含导出钉释放）后卷内数据 ≈ `live_bytes` 加小型 JSON 元数据，
    满足 `volume_bytes ≤ 1.2 × live_bytes + 2 MiB`（`/stats` 的
    `disk_budget.within_budget` 实时判定）。
-5. **内存有界**：BSON 解析器使用固定小缓冲，绝不按声明长度预分配；
+5. **索引一致性**：每个索引维护排序的 `(key, _id)` 列表，键为点路径值的
+   可排序编码（int 为 8 字节无符号化补码，string 为 UTF-8 字节）。写入/删除
+   在提交锁内就地更新所有已建索引，故索引进度与文档版号同源；索引定义文件
+   记录构建时的版号水位，重启时据此重放更新的提交（最终字节取自恢复后的
+   活态索引，即使原始段已被压实回收也正确）。索引条目文件与定义文件都
+   fsync 后原子封存：中断构建无定义文件、重启清理其孤儿条目文件，不会暴露
+   半成品；已建索引不参与版号，重建索引复用原单号幂等。
+6. **内存有界**：BSON 解析器使用固定小缓冲，绝不按声明长度预分配；
    长度前缀先与单文档上限/父文档边界校验；请求体与大批量不进内存；
    删除重写一次只持有一篇文档（≤ `MAX_DOC_BYTES`）；导出 64 KiB 分块。
    自测中连续上传 96 MB / 12000 篇文档后服务 RSS 约 32 MiB，且不随总量
@@ -226,18 +280,23 @@ python3 -I tools/selftest.py
 6. 40 次覆盖产生的垃圾段在压实后全部回收且满足 1.2×+2MiB；
 7. 3 轮 `kill -9`（进程组 SIGKILL）+ 同卷重启：版号续增、旧单号原样
    重交回原版号、压实边界恢复、删除持久；
-8. 96 MB / 12000 文档流式上传的 RSS 边界与声明超长攻击；
-9. 路由别名、样本 HTTP 读取、路径穿越拦截、回执查询。
+8. 96 MB / 12000 文档流式上传的 RSS 边界与声明超长攻击；在该大仓上建索引
+   的额外内存有界（不随仓长线性增长）；
+9. 二级索引：建/列/删、单号幂等与坏参 400、int 合排与 string UTF-8 序、
+   闭区间/开区间与 `X-Read-Bytes ≤ 命中长`、覆盖/删字段/删祖先文档的增量
+   维护、`kill -9` 重启后索引与回执保留、孤儿半途构建清理；
+10. 路由别名、样本 HTTP 读取、路径穿越拦截、回执查询。
 
-最近一次在最终代码上连续运行的结果：**`CHECKS: 133  FAILURES: 0 — ALL SELF-TESTS PASSED`**
-（含 3 轮 SIGKILL 重启、96 MB 流式内存、并发钉选一致性与盘占预算）。
+最近一次在最终代码上连续运行的结果：**`CHECKS: 188  FAILURES: 0 — ALL SELF-TESTS PASSED`**
+（含 3 轮 SIGKILL 重启、96 MB 流式内存、索引构建期并发写/压实、索引持久化
+与半途构建清理、并发钉选一致性与盘占预算）。
 
 ## 目录
 
 ```
 bsonarchive/
-  bson.py      # BSON 1.1 流式校验解析器、字节拼接点路径删除、writer/decoder
-  store.py     # 持久化 MVCC 段存储、钉选快照、压实/GC、恢复、回执
+  bson.py      # BSON 1.1 流式校验解析器、字节拼接点路径删除、点路径查找、writer/decoder
+  store.py     # 持久化 MVCC 段存储、钉选快照、压实/GC、恢复、回执、二级索引
   server.py    # ThreadingHTTPServer + 路由 + 流式上传/导出
   config.py    # 环境变量配置
 tools/

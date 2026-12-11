@@ -633,6 +633,44 @@ def delete_dot_path(doc: bytes, path: str) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# Dot-path lookup for secondary indexes
+# ---------------------------------------------------------------------------
+
+def lookup_path_value(doc: bytes, path: str) -> tuple[int, bytes] | None:
+    """Return ``(type_code, raw_value)`` for the element at dot ``path``.
+
+    ``raw_value`` excludes the key/type header (for a string it still holds
+    the 4-byte length prefix and the trailing NUL).  Returns ``None`` when a
+    segment is missing, an intermediate segment is not an embedded document,
+    or the document bytes are malformed.
+    """
+    try:
+        parts = split_dot_path(path)
+    except PathError:
+        return None
+    current = doc
+    for depth, target in enumerate(parts):
+        found = None
+        try:
+            for key, t, _type_pos, value_start, value_end in \
+                    _iter_elements(current):
+                if key == target:
+                    found = (t, value_start, value_end)
+                    break
+        except PathError:
+            return None
+        if found is None:
+            return None
+        t, value_start, value_end = found
+        if depth == len(parts) - 1:
+            return t, current[value_start:value_end]
+        if t != T_DOCUMENT:
+            return None
+        current = current[value_start:value_end]
+    return None  # pragma: no cover - unreachable for non-empty paths
+
+
+# ---------------------------------------------------------------------------
 # Minimal decoder / writer used by samples and self-tests
 # ---------------------------------------------------------------------------
 

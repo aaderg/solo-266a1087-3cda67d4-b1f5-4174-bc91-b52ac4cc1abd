@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import config
 from .bson import (BSONError, SUPPORTED_TYPES, TYPE_NAMES,
                    validate_stream)
-from .store import Store, StoreError, TicketConflict
+from .store import INDEX_TYPES, Store, StoreError, TicketConflict
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLES_DIR = REPO_ROOT / "samples"
@@ -82,6 +82,13 @@ curl -s http://{host}:{port}/api/v1/stats | python3 -m json.tool
 # 流式导出（响应头 X-Export-Version 即锁定的起始版）
 curl -s -D - -o /tmp/export.bson http://{host}:{port}/api/v1/export
 
+# 建二级索引并按值闭区间导出（按值、再按 _id 升序；X-Read-Bytes 为实读字节）
+curl -s -X POST http://{host}:{port}/api/v1/indexes \\
+  -H 'Content-Type: application/json' -H 'X-Request-Id: idx-1' \\
+  -d '{{"path":"meta.level1.value","type":"int"}}'
+curl -s -D - -o /tmp/part.bson \\
+  'http://{host}:{port}/api/v1/export?path=meta.level1.value&min=1&max=9'
+
 # 按点路径删字段（禁止删顶层 _id；字节级保留其余类型/键序）
 curl -s -X POST http://{host}:{port}/api/v1/delete \\
   -H 'Content-Type: application/json' -H 'X-Request-Id: del-1' \\
@@ -103,7 +110,10 @@ done</pre>
 <tr><td>GET</td><td><code>/api/v1/info</code></td><td>限制、允许类型、单号约定</td></tr>
 <tr><td>GET</td><td><code>/api/v1/stats</code></td><td>version / documents / live_bytes / volume_bytes / 压实与钉选状态</td></tr>
 <tr><td>POST</td><td><code>/api/v1/bson</code></td><td>原始 BSON 流整批上传；单号走 <code>X-Request-Id</code> 等头或 <code>?request_id=</code></td></tr>
-<tr><td>GET</td><td><code>/api/v1/export[.bson]</code></td><td>流式导出当前（或 <code>?version=N</code>）锁定版本的全部文档原始字节</td></tr>
+<tr><td>GET</td><td><code>/api/v1/export[.bson]</code></td><td>流式导出当前（或 <code>?version=N</code>）锁定版本的全部文档原始字节；加 <code>?path=a.b.c</code> 与可选 <code>min</code>/<code>max</code> 则按索引值区间导出</td></tr>
+<tr><td>POST</td><td><code>/api/v1/indexes</code></td><td>按点路径建持久索引：<code>{{"path":"meta.n","type":"int"}}</code>（int=32/64 位有符号整数合排，string=UTF-8 序）；单号幂等，不改版号</td></tr>
+<tr><td>GET</td><td><code>/api/v1/indexes</code></td><td>列出索引（path/type/条目数/构建版本）</td></tr>
+<tr><td>DELETE</td><td><code>/api/v1/indexes?path=a.b.c</code></td><td>按 path 删除索引（不存在 404）</td></tr>
 <tr><td>GET</td><td><code>/api/v1/documents</code></td><td>文档清单（_id 与字节数）</td></tr>
 <tr><td>GET</td><td><code>/api/v1/documents/&lt;_id&gt;</code></td><td>取单篇原始 BSON</td></tr>
 <tr><td>POST</td><td><code>/api/v1/delete</code></td><td>JSON 批量点路径删字段：<code>{{"operations":[{{"_id":"...","path":"a.b.c"}}]}}</code></td></tr>
@@ -133,6 +143,18 @@ def _canonical_path(path: str) -> str:
             p = p[len(prefix):]
             break
     return "/" + p
+
+
+class CountingSink:
+    """Write-through sink that counts the payload bytes actually read."""
+
+    def __init__(self, write: Any) -> None:
+        self._write = write
+        self.count = 0
+
+    def __call__(self, data: bytes) -> None:
+        self._write(data)
+        self.count += len(data)
 
 
 class ArchiveHandler(BaseHTTPRequestHandler):
@@ -351,6 +373,17 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                 "/backup/export", "/archive.bson"):
             return self._h_export(query)
 
+        # ---- secondary indexes -------------------------------------------
+        if method == "GET" and path in ("/indexes", "/index"):
+            return self._h_indexes_list()
+        if method == "POST" and path in ("/indexes", "/index"):
+            return self._h_index_create(query)
+        if method == "DELETE" and path in ("/indexes", "/index"):
+            return self._h_index_delete(query)
+        m = re.fullmatch(r"/indexes/(?P<path>[^/]+)", path)
+        if m and method == "DELETE":
+            return self._h_index_delete(query, m.group("path"))
+
         # ---- documents ---------------------------------------------------
         if method == "GET" and path == "/documents":
             return self._send_json(200, {
@@ -439,6 +472,9 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                 "GET  /api/v1/stats",
                 "POST /api/v1/bson",
                 "GET  /api/v1/export",
+                "POST /api/v1/indexes",
+                "GET  /api/v1/indexes",
+                "DELETE /api/v1/indexes?path=a.b.c",
                 "GET  /api/v1/documents",
                 "GET  /api/v1/documents/{_id}",
                 "POST /api/v1/delete",
@@ -447,6 +483,15 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                 "GET  /api/v1/receipts/{ticket}",
                 "GET  /samples/{name}",
             ],
+            "indexes": {
+                "types": list(INDEX_TYPES),
+                "int_ordering": "int32 and int64 share one signed numeric "
+                                "order",
+                "string_ordering": "UTF-8 byte order",
+                "export": "GET /api/v1/export?path=a.b.c[&min=..][&max=..]",
+                "not_indexed": "documents missing the path, or whose value "
+                               "has a different type, are excluded",
+            },
         })
 
     def _reply_commit(self, manifest: dict[str, Any], outcome: str,
@@ -647,7 +692,13 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                 raise StoreError(400, "bad_version",
                                  f"version must be an integer, got "
                                  f"{target_raw!r}")
+
+        path = (query.get("path") or query.get("index") or [None])[0]
+        if path is not None and path != "":
+            return self._h_export_indexed(path, query, target)
+
         snap = self.store.acquire_snapshot(target)
+        sink = CountingSink(self.wfile.write)
         try:
             self.send_response(200)
             self.send_header("Content-Type", "application/bson")
@@ -655,12 +706,13 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             self.send_header("X-Export-Version", str(snap.version))
             self.send_header("X-Archive-Version", config.SERVICE_VERSION)
             self.send_header("X-Document-Count", str(len(snap.items)))
+            self.send_header("X-Read-Bytes", str(snap.total_bytes))
             self.send_header(
                 "Content-Disposition",
                 f'attachment; filename="archive-v{snap.version}.bson"')
             self.end_headers()
             for _doc_id, loc in snap.items:
-                self.store.stream_loc(loc, self.wfile.write)
+                self.store.stream_loc(loc, sink)
             try:
                 self.wfile.flush()
             except OSError:
@@ -673,6 +725,74 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             sys.stderr.write(
                 f"[bson-archive] export stream aborted at v{snap.version}: "
                 f"{type(exc).__name__}: {exc}\n")
+            self.close_connection = True
+        finally:
+            snap.close()
+
+    def _h_export_indexed(self, path: str,
+                          query: dict[str, list[str]],
+                          target: int | None) -> None:
+        info = self.store.index_info(path)
+        if info is None:
+            raise StoreError(404, "index_not_found",
+                             f"no index defined on {path!r}; create it with "
+                             "POST /indexes", path=path)
+
+        def bound(name: str) -> bytes | None:
+            values = query.get(name)
+            if not values or values[0] == "":
+                return None
+            return self.store.index_bound_key(info["type"], values[0], name)
+
+        key_min = bound("min")
+        key_max = bound("max")
+        if (key_min is not None and key_max is not None
+                and key_min > key_max):
+            raise StoreError(
+                400, "bad_index_bound",
+                "min is greater than max", bound="min", min=query.get("min"),
+                max=query.get("max"))
+
+        acquired = self.store.acquire_index_snapshot(path, key_min, key_max)
+        if acquired is None:
+            raise StoreError(404, "index_not_found",
+                             f"no index defined on {path!r}", path=path)
+        snap, items = acquired
+        total = sum(loc.length for _doc_id, loc in items)
+        sink = CountingSink(self.wfile.write)
+        read_bytes = 0
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/bson")
+            self.send_header("Content-Length", str(total))
+            self.send_header("X-Export-Version", str(snap.version))
+            self.send_header("X-Archive-Version", config.SERVICE_VERSION)
+            self.send_header("X-Document-Count", str(len(items)))
+            # A safe upper bound known before streaming; ``read_bytes``
+            # replaces it below when the streaming helper reports less.
+            self.send_header("X-Read-Bytes", str(snap.total_bytes))
+            self.send_header("X-Index-Path", path)
+            if key_min is not None:
+                self.send_header("X-Index-Min", query["min"][0])
+            if key_max is not None:
+                self.send_header("X-Index-Max", query["max"][0])
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="archive-{path}-v{snap.version}.bson"')
+            self.end_headers()
+            read_bytes = self.store.stream_locs(
+                [loc for _doc_id, loc in items], sink)
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError, OSError):
+            self.close_connection = True
+        except Exception as exc:  # noqa: BLE001 - headers already sent
+            sys.stderr.write(
+                f"[bson-archive] indexed export stream aborted at "
+                f"v{snap.version}: {type(exc).__name__}: {exc}\n")
             self.close_connection = True
         finally:
             snap.close()
@@ -694,8 +814,99 @@ class ArchiveHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    # -- secondary index handlers -----------------------------------------
+
+    def _h_indexes_list(self) -> None:
+        indexes = self.store.list_indexes()
+        self._send_json(200, {
+            "ok": True,
+            "version": self.store.version,
+            "count": len(indexes),
+            "indexes": indexes,
+        })
+
+    def _h_index_create(self, query: dict[str, list[str]]) -> None:
+        body: dict[str, Any] = {}
+        raw_body = b""
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
+        if length > 0:
+            payload, raw_body = self._read_json_body()
+            if payload is not None and not isinstance(payload, dict):
+                raise StoreError(400, "bad_request",
+                                 "index request body must be a JSON object")
+            body = payload or {}
+
+        def field(name: str) -> Any:
+            values = query.get(name)
+            if values and values[0] != "":
+                return values[0]
+            return body.get(name)
+
+        path = field("path")
+        itype = field("type")
+        if path is None or path == "":
+            raise StoreError(400, "bad_index_path",
+                             "index request requires a 'path'")
+        if itype is None or itype == "":
+            raise StoreError(400, "bad_index_type",
+                             "index request requires a 'type'")
+        self.store.validate_index_args(path, itype)
+
+        ticket = self._ticket(query, body.get("request_id"))
+        generated = ticket is None
+        if generated:
+            ticket = self._new_ticket()
+        fingerprint = hashlib.sha256(
+            json.dumps({"path": path, "type": itype}, sort_keys=True,
+                       separators=(",", ":")).encode("utf-8")).hexdigest()
+
+        result, outcome = self.store.create_index(
+            ticket, path, itype, fingerprint)
+        result = dict(result)
+        result.update({
+            "ok": True,
+            "request_id": ticket,
+            "ticket_generated": generated,
+            "idempotent": outcome == "replay",
+            "created": outcome == "created",
+            "kind": "index",
+        })
+        self._send_json(200 if outcome == "replay" else 201, result, {
+            "X-Request-Id": ticket,
+            "X-Version": str(self.store.version),
+            "X-Idempotent": "1" if outcome == "replay" else "0",
+        })
+
+    def _h_index_delete(self, query: dict[str, list[str]],
+                        path: str | None = None) -> None:
+        if path is None:
+            values = query.get("path")
+            path = values[0] if values else None
+        if path is None and self.command == "DELETE" and \
+                int(self.headers.get("Content-Length", "0") or "0") > 0:
+            payload, _raw = self._read_json_body()
+            if isinstance(payload, dict):
+                path = payload.get("path")
+        if not isinstance(path, str) or not path:
+            raise StoreError(400, "bad_index_path",
+                             "DELETE /indexes requires ?path=a.b.c")
+        result = self.store.drop_index(path)
+        self._send_json(200, {"ok": True, **result,
+                              "current_version": self.store.version})
+
     def _h_receipt(self, ticket: str) -> None:
         receipt = self.store.get_receipt(ticket)
+        if receipt is None:
+            receipt = self.store.get_index_receipt(ticket)
+            if receipt is not None:
+                receipt = dict(receipt)
+                info = self.store.index_info(receipt.get("path", ""))
+                if info is not None:
+                    receipt["entries"] = info["entries"]
+                    receipt["current_version"] = info["current_version"]
         if receipt is None:
             self._send_error(404, "receipt_not_found",
                              f"no receipt for request id {ticket!r}",

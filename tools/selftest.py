@@ -831,6 +831,7 @@ def phase_restart_durability(tmp: Path) -> None:
 
         for cycle in range(3):
             kill_hard(proc)
+            log.close()
             proc, log = start_subproc(data_dir, port)
             cli = Client(port)
             exp_v = 3 + cycle
@@ -862,6 +863,7 @@ def phase_restart_durability(tmp: Path) -> None:
 
         # Final restart after a compaction boundary and the last new write (v6).
         kill_hard(proc)
+        log.close()
         proc, log = start_subproc(data_dir, port)
         cli = Client(port)
         st = cli.stats()
@@ -969,6 +971,261 @@ def phase_memory(tmp: Path) -> None:
         st = cli.stats()
         check(st["documents"] == 12000 and st["version"] == 2,
               "memory-store stats correct after all traffic", st)
+
+        # Building an index over 96 MB / 12000 docs must keep the extra
+        # memory independent of the archive length (RSS stays bounded).
+        base_v = st["version"]
+        rss_before = read_rss(proc)
+        t0 = time.time()
+        status, obj, _ = cli.json_call(
+            "POST", "/api/v1/indexes",
+            {"path": "seq", "type": "int", "request_id": "mem-idx"},
+            headers={"X-Request-Id": "mem-idx"}, )
+        build_s = time.time() - t0
+        rss_after = read_rss(proc)
+        check(status == 201 and obj["entries"] == 12000 and build_s < 120,
+              "index build over 96 MB / 12000 docs completes", (status, obj,
+                                                                build_s))
+        check(rss_after < 250 * 1024 * 1024
+              and rss_after - rss_before < 60 * 1024 * 1024,
+              f"index build RSS {rss_after/1048576:.1f} MiB bounded "
+              f"(delta {(rss_after-rss_before)/1048576:.1f} MiB)",
+              {"before": rss_before, "after": rss_after})
+        check(cli.stats()["version"] == base_v,
+              "index build left the document version unchanged")
+        status, _data, hdrs = cli.raw(
+            "GET", "/api/v1/export?path=seq&min=5999&max=5999")
+        check(status == 200 and hdrs.get("x-document-count") == "2",
+              "index range export over large store", hdrs)
+    finally:
+        kill_hard(proc)
+        log.close()
+
+
+def phase_indexes(tmp: Path) -> None:
+    section("10. secondary indexes: create/query/range/drop, durability")
+    data_dir = tmp / "store-index"
+    store, httpd, cli = start_inproc(str(data_dir), compact_every=1000)
+    try:
+        docs = [
+            encode_document([("_id", "p1"), ("n", Int32(10)), ("s", "apple"),
+                             ("meta", [("rank", Int64(3))])]),
+            encode_document([("_id", "p2"), ("n", Int64(5)), ("s", "banana"),
+                             ("meta", [("rank", Int32(1))])]),
+            encode_document([("_id", "p3"), ("n", Int64(10)), ("s", "Cherry")]),
+            encode_document([("_id", "p4"), ("n", "nope"), ("s", "date")]),
+            encode_document([("_id", "p5"), ("n", Int32(-7)), ("s", "Äpfel")]),
+        ]
+        st, r, _ = cli.upload_bson(b"".join(docs), "idx-seed")
+        check(st == 200 and r["version"] == 1, "index seed upload v1", r)
+        v0 = cli.stats()["version"]
+
+        # Bad create arguments -> 400.
+        for payload, label in (
+                ({"path": "n", "type": "double"}, "bad type"),
+                ({"path": "", "type": "int"}, "empty path"),
+                ({"path": "a..b", "type": "int"}, "empty segment"),
+                ({"path": "_id", "type": "string"}, "_id target")):
+            st, obj, _ = cli.json_call("POST", "/api/v1/indexes", payload)
+            check(st == 400 and obj.get("code", "").startswith("bad_index"),
+                  f"index create rejects {label}", (st, obj))
+
+        # Create an int index; version must not change.
+        st, obj, hdrs = cli.json_call(
+            "POST", "/api/v1/indexes",
+            {"path": "n", "type": "int", "request_id": "idx-n"},
+            headers={"X-Request-Id": "idx-n"})
+        check(st == 201 and obj["entries"] == 4 and obj["type"] == "int",
+              "int index built (missing/wrong-type doc excluded)", obj)
+        check(cli.stats()["version"] == v0,
+              "creating an index does not change the version", cli.stats())
+
+        # Same ticket + same args -> replay of the original result.
+        st, rep, _ = cli.json_call(
+            "POST", "/api/v1/indexes", {"path": "n", "type": "int"},
+            headers={"X-Request-Id": "idx-n"})
+        check(st == 200 and rep.get("idempotent") is True
+              and rep.get("gen") == obj.get("gen"),
+              "same ticket + same args replays original result", rep)
+        # Same ticket + different args -> 409.
+        st, conf, _ = cli.json_call(
+            "POST", "/api/v1/indexes", {"path": "s", "type": "string"},
+            headers={"X-Request-Id": "idx-n"})
+        check(st == 409, "same ticket + different args -> 409", (st, conf))
+        # Same path, different type -> 409.
+        st, conf, _ = cli.json_call(
+            "POST", "/api/v1/indexes", {"path": "n", "type": "string"},
+            headers={"X-Request-Id": "idx-n2"})
+        check(st == 409 and conf.get("existing_type") == "int",
+              "rebuilding same path with another type -> 409", (st, conf))
+
+        # List reflects path/type/entries.
+        st, lst, _ = cli.json_call("GET", "/api/v1/indexes")
+        check(st == 200 and lst["count"] == 1
+              and lst["indexes"][0]["path"] == "n"
+              and lst["indexes"][0]["entries"] == 4,
+              "GET /indexes lists index with entry count", lst)
+
+        def export_ids(path: str) -> tuple[int, list[str], dict]:
+            st, data, hdrs = cli.raw("GET", path)
+            if st != 200:
+                return st, [], hdrs
+            p = tmp / "idx-export.bson"
+            p.write_bytes(data)
+            recs = validate_stream(str(p), max_doc_bytes=config.MAX_DOC_BYTES,
+                                   max_depth=config.MAX_DEPTH)
+            check(hdrs.get("content-length") == str(len(data)),
+                  f"{path}: content-length equals body", hdrs)
+            return st, [r.id for r in recs], hdrs
+
+        # Full scan ordered by value then _id; int32/int64 co-sort.
+        st, ids, hdrs = export_ids("/api/v1/export?path=n")
+        check(st == 200 and ids == ["p5", "p2", "p1", "p3"],
+              "int index export = value asc then _id asc; widths co-sort", ids)
+        check(int(hdrs["x-read-bytes"]) <= sum(
+            cli.stats()["live_bytes"] for _ in [0]),
+            "X-Read-Bytes reported as digits", hdrs.get("x-read-bytes"))
+        check(hdrs.get("x-export-version") == str(v0),
+              "indexed export pins current version", hdrs)
+
+        # Inclusive closed interval [5, 10].
+        st, ids, hdrs = export_ids("/api/v1/export?path=n&min=5&max=10")
+        check(st == 200 and ids == ["p2", "p1", "p3"],
+              "closed interval min/max inclusive", ids)
+        st, ids, _ = export_ids("/api/v1/export?path=n&min=10")
+        check(ids == ["p1", "p3"], "open-ended min", ids)
+        st, ids, _ = export_ids("/api/v1/export?path=n&max=5")
+        check(ids == ["p5", "p2"], "open-ended max", ids)
+        st, ids, _ = export_ids(
+            "/api/v1/export?path=n&min=-7&max=-7")
+        check(ids == ["p5"], "exact-point interval", ids)
+        # X-Read-Bytes <= sum of matched document lengths.
+        st, data, hdrs = cli.raw("GET", "/api/v1/export?path=n&min=10")
+        p = tmp / "idx-match.bson"
+        p.write_bytes(data)
+        recs = validate_stream(str(p), max_doc_bytes=config.MAX_DOC_BYTES,
+                               max_depth=config.MAX_DEPTH)
+        matched = sum(r.length for r in recs)
+        check(int(hdrs["x-read-bytes"]) <= matched,
+              "X-Read-Bytes <= matched document bytes",
+              (hdrs.get("x-read-bytes"), matched))
+
+        # Bad bounds -> 400; missing index -> 404.
+        st, obj, _ = cli.json_call("GET", "/api/v1/export?path=n&min=abc")
+        check(st == 400 and obj["code"] == "bad_index_bound",
+              "non-integer bound -> 400", (st, obj))
+        st, obj, _ = cli.json_call("GET", "/api/v1/export?path=n&min=9&max=1")
+        check(st == 400, "min > max -> 400", (st, obj))
+        st, obj, _ = cli.json_call("GET", "/api/v1/export?path=missing")
+        check(st == 404 and obj["code"] == "index_not_found",
+              "export via unknown index -> 404", (st, obj))
+
+        # String index (UTF-8 byte order).
+        st, obj, _ = cli.json_call(
+            "POST", "/api/v1/indexes", {"path": "s", "type": "string"},
+            headers={"X-Request-Id": "idx-s"})
+        check(st == 201 and obj["entries"] == 5, "string index built", obj)
+        st, ids, _ = export_ids("/api/v1/export?path=s")
+        check(ids == ["p3", "p1", "p2", "p4", "p5"],
+              "string index orders by UTF-8 bytes", ids)
+        st, ids, _ = export_ids("/api/v1/export?path=s&min=apple&max=cherry")
+        check(ids == ["p1", "p2"], "string closed interval", ids)
+
+        # Nested path index and a delete that removes the ancestor document.
+        st, obj, _ = cli.json_call(
+            "POST", "/api/v1/indexes", {"path": "meta.rank", "type": "int"},
+            headers={"X-Request-Id": "idx-rank"})
+        check(st == 201 and obj["entries"] == 2, "nested path index built",
+              obj)
+
+        # Incremental updates: overwrite removes/changes the indexed value.
+        cli.upload_bson(encode_document(
+            [("_id", "p1"), ("s", "apple"), ("n", Int64(99))]), "idx-up1")
+        st, ids, _ = export_ids("/api/v1/export?path=n&min=10")
+        check(ids == ["p3", "p1"],
+              "overwrite updates the indexed value (10 -> 99; 5 gone)", ids)
+        st, ids, _ = export_ids("/api/v1/export?path=n&min=99")
+        check(ids == ["p1"], "new value inserted into the index", ids)
+        # Delete the indexed field -> drops out of the index.
+        cli.json_call("POST", "/api/v1/delete", {
+            "request_id": "idx-del",
+            "operations": [{"_id": "p3", "path": "n"}],
+        })
+        st, ids, _ = export_ids("/api/v1/export?path=n")
+        check("p3" not in ids and ids == ["p5", "p2", "p1"],
+              "deleting the indexed field drops the entry", ids)
+        # Delete the whole ancestor document (rewrite without meta).
+        cli.upload_bson(encode_document([("_id", "p2"), ("s", "banana")]),
+                        "idx-up2")
+        st, data, hdrs = cli.raw("GET", "/api/v1/export?path=meta.rank")
+        check(st == 200 and data == b""
+              and hdrs.get("x-document-count") == "0"
+              and hdrs.get("content-length") == "0",
+              "removing an ancestor document drops nested entry", hdrs)
+
+        # Duplicate same-ticket delete of the index: exactly one 200 / 404.
+        st, dropper, _ = cli.json_call(
+            "GET", "/api/v1/indexes")
+        st, drop, _ = cli.json_call("DELETE", "/api/v1/indexes?path=s")
+        check(st == 200 and drop["entries_removed"] == 5,
+              "DELETE /indexes removes a path", drop)
+        st, obj, _ = cli.json_call("DELETE", "/api/v1/indexes?path=s")
+        check(st == 404 and obj["code"] == "index_not_found",
+              "deleting a missing index -> 404", (st, obj))
+        st, ids, _ = export_ids("/api/v1/export?path=s")
+        check(st == 404, "export via deleted index -> 404", st)
+
+        # Index receipt is queryable.
+        st, rec, _ = cli.json_call("GET", "/api/v1/receipts/idx-n")
+        check(st == 200 and rec["receipt"]["kind"] == "index",
+              "index build receipt is retrievable", rec)
+    finally:
+        stop_inproc(store, httpd)
+
+    # Durability: indexes and receipts survive a restart, including a
+    # SIGKILL mid-build (which must leave no half-built definition).
+    proc_dir = tmp / "store-index-restart"
+    port = free_port()
+    proc, log = start_subproc(proc_dir, port)
+    cli = Client(port, timeout=120)
+    try:
+        st, r, _ = cli.upload_bson((SAMPLES / "nested_valid.bson").read_bytes(),
+                                   "idxr-seed")
+        check(st == 200 and r["version"] == 1, "restart-index seed v1", r)
+        st, obj, _ = cli.json_call(
+            "POST", "/api/v1/indexes",
+            {"path": "meta.level1.value", "type": "int"},
+            headers={"X-Request-Id": "idxr-1"})
+        check(st == 201, "restart-index build", (st, obj))
+        v_before = cli.stats()["version"]
+        kill_hard(proc)
+        log.close()
+        proc, log = start_subproc(proc_dir, port)
+        cli = Client(port, timeout=120)
+        st, lst, _ = cli.json_call("GET", "/api/v1/indexes")
+        check(st == 200 and lst["count"] == 1
+              and lst["indexes"][0]["path"] == "meta.level1.value",
+              "index persists across kill -9", lst)
+        check(cli.stats()["version"] == v_before,
+              "index build never advanced the version", cli.stats())
+        st, rec, _ = cli.json_call("GET", "/api/v1/receipts/idxr-1")
+        check(st == 200 and rec["receipt"]["kind"] == "index",
+              "index receipt persists across kill -9", rec)
+        st, rep, _ = cli.json_call(
+            "POST", "/api/v1/indexes",
+            {"path": "meta.level1.value", "type": "int"},
+            headers={"X-Request-Id": "idxr-1"})
+        check(st == 200 and rep.get("idempotent") is True,
+              "re-posting the index ticket replays after restart", rep)
+        # Orphan entry file without a definition is cleaned on restart.
+        (proc_dir / "indexes").mkdir(exist_ok=True)
+        orphan = proc_dir / "indexes" / "i0000000099.e00000.bin"
+        orphan.write_bytes(b"\x00\x00\x00\x00")
+        kill_hard(proc)
+        log.close()
+        proc, log = start_subproc(proc_dir, port)
+        cli = Client(port, timeout=120)
+        check(not orphan.exists(), "orphan half-built index file removed")
     finally:
         kill_hard(proc)
         log.close()
@@ -1023,6 +1280,7 @@ def main() -> int:
         phase_disk_garbage(tmp)
         phase_restart_durability(tmp)
         phase_memory(tmp)
+        phase_indexes(tmp)
         phase_aliases_samples(tmp)
     except Exception:  # noqa: BLE001
         import traceback
